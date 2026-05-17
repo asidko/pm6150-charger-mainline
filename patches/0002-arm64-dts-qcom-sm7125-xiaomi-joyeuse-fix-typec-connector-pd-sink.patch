@@ -1,0 +1,75 @@
+From: pm6150-charger-mainline contributors
+Subject: [PATCH] arm64: dts: qcom: sm7125-xiaomi-common: configure typec
+ connector as PD sink
+
+The connector child of `pm6150_typec` is declared as `power-role = "source"`
+with only `source-pdos` and no sink configuration. With this, TCPM never
+issues a PD `Request` in response to a source's `Source_Capabilities`,
+because it has no `sink-pdos` to advertise as the sink's wants.
+
+Symptom: with a PD-capable charger plugged in,
+`/sys/class/power_supply/tcpm-source-psy-.../online` stays 0,
+`voltage_max` stays 0, and the source falls back to 5 V VSafe5V after
+several hard-reset retries. Lifetime IRQ counters illustrate this
+unambiguously:
+
+  msg-rx             = 4504   (PD Source_Capabilities received)
+  msg-rx-discarded   = 13370  (every PD message discarded)
+  msg-tx             = 0      (sink never replies)
+  sig-tx             = 6      (six hard-resets — TCPM giving up)
+
+This patch:
+ - changes `power-role` to `"dual"` (DRP) so the phone can be either
+ - adds `try-power-role = "sink"` so the phone prefers being charged
+ - adds three `sink-pdos` (5/9/12 V at 3 A) that cover the common
+   laptop / phone PD chargers; 15 V and 20 V are deliberately omitted
+   because PM6150's SMB5 input is rated to ~13 V
+ - adds `op-sink-microwatt = <15000000>` as the operating point
+ - reduces the existing `source-pdos` to 500 mA, since this is a
+   handset and OTG VBUS comes from the phone battery, not a wall
+
+The fix is additive: when no PD source is plugged, BC1.2 / SDP fallback
+still works exactly as before (the `pm6150_chgr_minimal` driver writes
+USBIN_ICL directly from BC1.2 detection, independent of PD). When a PD
+source IS plugged, TCPM now negotiates 5 / 9 / 12 V depending on the
+charger.
+
+Tested on Xiaomi Redmi Note 9 Pro Global (joyeuse, SM7125 + PM6150).
+
+Signed-off-by: <fill-in>
+---
+ .../boot/dts/qcom/sm7125-xiaomi-common.dtsi   | 19 +++++++++++++++----
+ 1 file changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm7125-xiaomi-common.dtsi b/arch/arm64/boot/dts/qcom/sm7125-xiaomi-common.dtsi
+--- a/arch/arm64/boot/dts/qcom/sm7125-xiaomi-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm7125-xiaomi-common.dtsi
+@@ -459,12 +459,23 @@
+ 	connector {
+ 		compatible = "usb-c-connector";
+
+-		power-role = "source";
++		power-role = "dual";
++		try-power-role = "sink";
+ 		data-role = "dual";
+ 		self-powered;
+
+-		source-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_DUAL_ROLE |
+-				PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP)>;
++		/* What the phone wants when acting as sink */
++		sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_DUAL_ROLE |
++				PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP)
++			     PDO_FIXED(9000, 3000, 0)
++			     PDO_FIXED(12000, 3000, 0)>;
++
++		/* Operating-point hint to TCPM (15 W) */
++		op-sink-microwatt = <15000000>;
++
++		/* What the phone offers when acting as source (OTG) */
++		source-pdos = <PDO_FIXED(5000, 500, PDO_FIXED_DUAL_ROLE |
++				PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP)>;
+
+ 		ports {
+ 			#address-cells = <1>;
+--
+2.54.0

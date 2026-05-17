@@ -10,12 +10,13 @@
  * plug-in fires the same register sequence downstream qpnp-smb5 uses
  * in SW_OVERRIDE_HC_MODE: disable AICL, set ICL/FCC, override APSD,
  * unsuspend input, enable charging. Result: 1.8 A stable ICL instead
- * of 500 mA trickle. No JEITA, no thermal mitigation, no PD.
+ * of 500 mA trickle. Adds termination at 100 % SoC, hot-side USBIN
+ * suspend, and a four-band software JEITA (cold/cool/normal/warm) that
+ * down-scales FCC outside the safe band. Hardware JEITA is not enabled.
  *
- * Module params:
- *   icl_ma=1800        USB input current limit (default 1800)
- *   fcc_ma=2000        battery fast-charge current target
- *   enable_writes=1    set to 0 to snapshot registers only (read-only)
+ * Module params: see individual MODULE_PARM_DESC below. The thermal
+ * bands and percent scalers are all tunable at runtime via
+ * /sys/module/pm6150_chgr_minimal/parameters/<name>.
  */
 
 #include <linux/module.h>
@@ -103,6 +104,48 @@ module_param(temp_resume_dc, int, 0644);
 MODULE_PARM_DESC(temp_resume_dc,
 	"battery temp (deci-degC) at or below which charging resumes after "
 	"thermal suspend (default 450 = 45.0 C).");
+
+/*
+ * Software JEITA bands. Below `cold` and between `cold` and `cool` the
+ * FCC is reduced (lithium plating risk at low temp). Between `warm` and
+ * the hot suspend threshold the FCC is also reduced (cell ageing
+ * acceleration). Default thresholds match conservative interpretations
+ * of JEITA 1808.
+ */
+static int temp_cold_dc = 100;        /* 10.0 C */
+module_param(temp_cold_dc, int, 0644);
+MODULE_PARM_DESC(temp_cold_dc,
+	"battery temp (deci-degC) at/below which to apply fcc_cold_pct (default 100 = 10.0 C).");
+
+static int temp_cool_dc = 150;        /* 15.0 C */
+module_param(temp_cool_dc, int, 0644);
+MODULE_PARM_DESC(temp_cool_dc,
+	"battery temp (deci-degC) at/below which to apply fcc_cool_pct (default 150 = 15.0 C).");
+
+static int temp_warm_dc = 450;        /* 45.0 C */
+module_param(temp_warm_dc, int, 0644);
+MODULE_PARM_DESC(temp_warm_dc,
+	"battery temp (deci-degC) at/above which to apply fcc_warm_pct (default 450 = 45.0 C).");
+
+static int fcc_cold_pct = 25;
+module_param(fcc_cold_pct, int, 0644);
+MODULE_PARM_DESC(fcc_cold_pct,
+	"percent of fcc_ma to use when temp <= temp_cold_dc (default 25).");
+
+static int fcc_cool_pct = 50;
+module_param(fcc_cool_pct, int, 0644);
+MODULE_PARM_DESC(fcc_cool_pct,
+	"percent of fcc_ma to use when temp_cold_dc < temp <= temp_cool_dc (default 50).");
+
+static int fcc_warm_pct = 50;
+module_param(fcc_warm_pct, int, 0644);
+MODULE_PARM_DESC(fcc_warm_pct,
+	"percent of fcc_ma to use when temp_warm_dc <= temp < temp_throttle_dc (default 50).");
+
+static int temp_zone_hyst_dc = 20;    /* 2.0 C */
+module_param(temp_zone_hyst_dc, int, 0644);
+MODULE_PARM_DESC(temp_zone_hyst_dc,
+	"hysteresis (deci-degC) applied when leaving a non-normal JEITA zone (default 20 = 2.0 C).");
 
 static struct device *pm6150_dev;
 static struct regmap *pm6150_rm;
@@ -331,6 +374,115 @@ static int set_usbin_suspended(bool suspended)
 		USBIN_SUSPEND_BIT, suspended ? USBIN_SUSPEND_BIT : 0);
 }
 
+/*
+ * Write FCC_CFG with a value derived from `ma`, clamped to the SMB5
+ * supported range (50–3000 mA in 50 mA steps). Returns the actual
+ * milliamps committed (post-rounding) or a negative errno.
+ */
+static int set_fcc_ma(int ma)
+{
+	int clamped, raw;
+
+	if (ma < 100)
+		clamped = 100;
+	else if (ma > 3000)
+		clamped = 3000;
+	else
+		clamped = ma;
+	raw = MA_TO_RAW(clamped);
+	if (regmap_write(pm6150_rm, FAST_CHARGE_CURRENT_CFG_REG, raw))
+		return -EIO;
+	return raw * 50;
+}
+
+/*
+ * Software JEITA zone state. We pick a zone from the current battery
+ * temperature with hysteresis on the exit edges, then dial FCC to a
+ * percent of the user-configured target. Hot-side suspension stays in
+ * supervise_safety() — JEITA only down-scales FCC, never raises VBUS or
+ * extends the safe band.
+ */
+enum jeita_zone { JZ_NORMAL = 0, JZ_COLD, JZ_COOL, JZ_WARM };
+
+static enum jeita_zone current_zone = JZ_NORMAL;
+
+static const char *zone_name(enum jeita_zone z)
+{
+	switch (z) {
+	case JZ_COLD: return "cold";
+	case JZ_COOL: return "cool";
+	case JZ_WARM: return "warm";
+	default:        return "normal";
+	}
+}
+
+static enum jeita_zone classify_zone(int temp_dc)
+{
+	int hyst = temp_zone_hyst_dc;
+
+	switch (current_zone) {
+	case JZ_COLD:
+		if (temp_dc > temp_cold_dc + hyst)
+			break;
+		return JZ_COLD;
+	case JZ_COOL:
+		if (temp_dc > temp_cool_dc + hyst)
+			break;
+		if (temp_dc <= temp_cold_dc)
+			return JZ_COLD;
+		return JZ_COOL;
+	case JZ_WARM:
+		if (temp_dc < temp_warm_dc - hyst)
+			break;
+		return JZ_WARM;
+	default:
+		break;
+	}
+
+	if (temp_dc <= temp_cold_dc)
+		return JZ_COLD;
+	if (temp_dc <= temp_cool_dc)
+		return JZ_COOL;
+	if (temp_dc >= temp_warm_dc && temp_dc < temp_throttle_dc)
+		return JZ_WARM;
+	return JZ_NORMAL;
+}
+
+static int zone_fcc_ma(enum jeita_zone z)
+{
+	int pct;
+
+	switch (z) {
+	case JZ_COLD: pct = fcc_cold_pct; break;
+	case JZ_COOL: pct = fcc_cool_pct; break;
+	case JZ_WARM: pct = fcc_warm_pct; break;
+	default:        return fcc_ma;
+	}
+	if (pct < 1) pct = 1;
+	if (pct > 100) pct = 100;
+	return (fcc_ma * pct) / 100;
+}
+
+static void supervise_jeita(int temp_dc)
+{
+	enum jeita_zone next;
+	int target;
+
+	if (!enable_writes)
+		return;
+
+	next = classify_zone(temp_dc);
+	if (next == current_zone)
+		return;
+
+	target = zone_fcc_ma(next);
+	pr_info("pm6150_chgr: JEITA zone %s -> %s (temp=%d.%d C, FCC -> %d mA)\n",
+		zone_name(current_zone), zone_name(next),
+		temp_dc / 10, abs(temp_dc) % 10, target);
+	if (set_fcc_ma(target) >= 0)
+		current_zone = next;
+}
+
 static int read_qg_int(enum power_supply_property prop, int *out)
 {
 	union power_supply_propval v = {0};
@@ -400,17 +552,23 @@ static void supervise_safety(void)
 
 static void reassert_fn(struct work_struct *w)
 {
+	int temp_dc;
+
 	if (is_usb_plugged()) {
 		if (enable_writes && needs_reapply()) {
 			mutex_lock(&apply_lock);
 			pr_info("pm6150_chgr: drift detected, re-applying SMB5 init\n");
 			apply_charge_config();
+			current_zone = JZ_NORMAL;
 			mutex_unlock(&apply_lock);
 		}
 		supervise_safety();
-	} else if (safety_suspend_active) {
-		/* unplugged — clear the safety latch so a fresh plug-in starts clean */
-		safety_suspend_active = false;
+		if (!read_qg_int(POWER_SUPPLY_PROP_TEMP, &temp_dc))
+			supervise_jeita(temp_dc);
+	} else {
+		if (safety_suspend_active)
+			safety_suspend_active = false;
+		current_zone = JZ_NORMAL;
 	}
 	if (reassert_period_ms > 0)
 		schedule_delayed_work(&reassert_work,
@@ -430,10 +588,12 @@ static int plug_notify(struct notifier_block *nb, unsigned long ev, void *v)
 		pr_info("pm6150_chgr: plug-in event\n");
 		if (enable_writes)
 			apply_charge_config();
+		current_zone = JZ_NORMAL;
 		snapshot_regs("post-plug-in");
 		mutex_unlock(&apply_lock);
 	} else if (!plugged && was_plugged) {
 		pr_info("pm6150_chgr: unplug event\n");
+		current_zone = JZ_NORMAL;
 	}
 	was_plugged = plugged;
 	return NOTIFY_OK;
@@ -487,5 +647,5 @@ module_exit(pm6150_chgr_exit);
 MODULE_LICENSE("GPL v2");
 MODULE_AUTHOR("alex / joyeuse mainline");
 MODULE_DESCRIPTION("PM6150 SMB5 minimal charger init for Xiaomi joyeuse");
-MODULE_VERSION("0.1");
+MODULE_VERSION("0.2");
 MODULE_SOFTDEP("pre: qcom_qg");

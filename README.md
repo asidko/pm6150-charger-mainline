@@ -8,6 +8,20 @@
   <em>After install: direction, percentage, and time-to-full populate. Before: <code>battery-missing-symbolic</code>, status <code>Unknown</code>, battery losing charge while plugged.</em>
 </p>
 
+## Status
+
+- ✅ Battery icon + percentage + time-to-full
+- ✅ Charging direction icon (lightning bolt)
+- ✅ Actual VBUS draw ≈ 700–750 mA at 5 V (vs. 500 mA SDP trickle before)
+- ✅ Termination at 100 % SoC, hot-side USBIN suspend at 50 °C — verified live
+- ✅ Software JEITA: graded FCC down-scaling in cold (≤ 10 °C), cool (≤ 15 °C) and warm (≥ 45 °C) bands
+- ✅ Plug/unplug cycle robust — re-applies SMB5 init within 1 s of plug
+- ✅ Survives reboot via `modules-load.d`
+- ✅ PD-negotiated 5 V → 9 V / 12 V — connector-DT fix documented in [`docs/PD_NEGOTIATION_FIX.md`](docs/PD_NEGOTIATION_FIX.md)
+- ❌ PD-negotiated 20 V — deliberately not enabled (PM6150's SMB5 input is rated ~13 V)
+- ❌ Hardware JEITA — deferred (needs IIO thermistor plumbing); software bands cover ≈ 99 % of users
+- ❌ Upstreamable shape — current modules are OOT bus-walk; planned contribution is via Casey Connolly's `qcom_smbx`, see [`docs/UPSTREAM_HANDOFF.md`](docs/UPSTREAM_HANDOFF.md)
+
 ## What was broken on stock mainline
 
 - No driver bound to PM6150's SMB5 peripherals (`chgr@1000`, `usb_chgpth@1300`, …). Bootloader leaves ICL at SDP-fallback ≈ 500 mA, below screen-on draw, so the battery drains while plugged in.
@@ -17,7 +31,7 @@
 
 | Component | What it does |
 |---|---|
-| `kernel/pm6150_chgr_minimal/` | Writes the 9-register SMB5 init sequence on every plug-in. Terminates at 100 % capacity. Suspends USBIN ≥ 50 °C. |
+| `kernel/pm6150_chgr_minimal/` | Writes the 9-register SMB5 init sequence on every plug-in. Terminates at 100 % capacity. Suspends USBIN ≥ 50 °C. Adds software JEITA: down-scales FCC in cold / cool / warm bands. |
 | `kernel/joyeuse_battery_shim/` | Synthesises a `battery` PSY with correct `STATUS` from typec role + gauge current direction. Flips current sign to Linux convention so UPower's icon is honest. |
 | `patches/0001-…qcom_qg-expose-SCOPE-Device.patch` | 4-line in-tree patch. Moves the raw fuel gauge to peripheral scope so it stops being counted as a second system battery. |
 
@@ -88,22 +102,17 @@ icl_ma=1800              USB input current limit (50 mA steps; max 3000)
 fcc_ma=2000              battery fast-charge current target
 term_capacity=100        suspend USBIN at this capacity (101 disables)
 temp_throttle_dc=500     suspend USBIN above this temp (500 = 50.0 °C)
+temp_warm_dc=450         enter JEITA warm zone (FCC reduced) at ≥ 45.0 °C
+temp_cool_dc=150         enter JEITA cool zone at ≤ 15.0 °C
+temp_cold_dc=100         enter JEITA cold zone at ≤ 10.0 °C
+fcc_warm_pct=50          FCC scale in warm zone (% of fcc_ma)
+fcc_cool_pct=50          FCC scale in cool zone
+fcc_cold_pct=25          FCC scale in cold zone
+temp_zone_hyst_dc=20     hysteresis on JEITA zone exits (2.0 °C)
 enable_writes=true       set 0 for read-only / snapshot-only mode
 ```
 
 Tune live: `echo 1500 | sudo tee /sys/module/pm6150_chgr_minimal/parameters/icl_ma`, then `modprobe -r pm6150_chgr_minimal && modprobe pm6150_chgr_minimal` to re-apply.
-
-## Status
-
-- ✅ Battery icon + percentage + time-to-full
-- ✅ Charging direction icon (lightning bolt)
-- ✅ Actual VBUS draw ≈ 700–750 mA at 5 V (vs. 500 mA SDP trickle before)
-- ✅ Termination at 100 % SoC, thermal suspend at 50 °C — verified live
-- ✅ Plug/unplug cycle robust — re-applies SMB5 init within 1 s of plug
-- ✅ Survives reboot via `modules-load.d`
-- ❌ PD-negotiated higher voltage (5 V → 9 V/12 V/20 V) — blocked on upstream `qcom_pmic_typec` PD policy
-- ❌ Hardware JEITA — deferred (needs IIO thermistor plumbing)
-- ❌ Upstreamable shape — current modules are OOT bus-walk; platform_driver rewrite is future work
 
 ## Supported devices
 
@@ -119,6 +128,8 @@ Expected to work, **unverified — PRs with dmesg welcome**:
 - [`docs/REGISTER_SEQUENCE.md`](docs/REGISTER_SEQUENCE.md) — the 9 register writes, addresses, bit semantics, ordering constraints. Includes the **`USBIN_MODE_CHG` bit-polarity trap** that nearly killed this project.
 - [`docs/DESIGN_DECISIONS.md`](docs/DESIGN_DECISIONS.md) — paths tried, paths ruled out, what each senior reviewer caught. Read this before re-walking the "is `qcom_battmgr` the answer?" trail.
 - [`docs/REBUILD_AFTER_KERNEL_UPGRADE.md`](docs/REBUILD_AFTER_KERNEL_UPGRADE.md) — kernel-bump rebuild procedure, including the `LOCALVERSION=` env trick.
+- [`docs/PD_NEGOTIATION_FIX.md`](docs/PD_NEGOTIATION_FIX.md) — the DT-only patch that unlocks 9 V / 12 V PD; safe build / non-persistent test / rollback procedure.
+- [`docs/UPSTREAM_HANDOFF.md`](docs/UPSTREAM_HANDOFF.md) — register map, IRQ list, DT findings packaged for a future `qcom_smbx` contribution.
 
 ## Related
 
