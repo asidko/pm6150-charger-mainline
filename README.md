@@ -17,7 +17,7 @@
 - ✅ Termination at 100 % SoC, backed by SMB5 hardware ITERM
 - ✅ Survives reboot via `modules-load.d` + `pm6150-chgr-late.service` (avoids the `qcom_qg`-probe race)
 - ✅ Module unload restores PMIC defaults
-- ❌ PD-negotiated 9 V / 12 V — blocked at U-Boot DTB level, see [`docs/PD_NEGOTIATION_FIX.md`](docs/PD_NEGOTIATION_FIX.md). Default 5 V / 1.8 A BC1.2 path works without it.
+- ✅ Charges from any USB-C source — Mac, laptop, PD-only wall adapter, power bank — via DT patch applied at boot through systemd-boot's `devicetree` directive. No bootloader rebuild needed. PD negotiates 5 / 9 / 12 V depending on charger. See [`docs/PD_NEGOTIATION_FIX.md`](docs/PD_NEGOTIATION_FIX.md).
 - ❌ PD-negotiated 20 V — deliberately not enabled (PM6150's SMB5 input rated ~13 V)
 - ❌ Hardware JEITA — deferred (needs IIO thermistor plumbing); software bands cover ≈ 99 % of users
 - ❌ Upstreamable shape — current modules are OOT bus-walk; planned contribution path: Casey Connolly's `qcom_smbx`, see [`docs/UPSTREAM_HANDOFF.md`](docs/UPSTREAM_HANDOFF.md)
@@ -61,6 +61,15 @@ echo 'options pm6150_chgr_minimal icl_ma=1800 fcc_ma=2000' \
 # systemd-modules-load races qcom_qg probe → load pm6150_chgr after the gauge is ready
 sudo install -m644 systemd/pm6150-chgr-late.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable pm6150-chgr-late.service
+
+# OPTIONAL — enable charging from any USB-C source (PD-only chargers, Mac, laptops)
+# Pick the DTB matching your panel: tianma or huaxing — `cat /sys/firmware/devicetree/base/model`
+sudo install -m644 sm7125-xiaomi-joyeuse-tianma-pd.dtb /boot/dtbs/qcom/
+sudo cp /boot/loader/entries/pmos.conf /boot/loader/entries/pmos.conf.bak
+sudo sed -i '/^initrd /a devicetree /dtbs/qcom/sm7125-xiaomi-joyeuse-tianma-pd.dtb' \
+    /boot/loader/entries/pmos.conf
+sudo sync
+# Reboot once; verify with `cat /sys/.../typec@1500/connector/power-role` → "dual"
 ```
 
 Module load order matters: `qcom_qg` → `joyeuse_battery_shim` → `pm6150_chgr_minimal`. The `MODULE_SOFTDEP` only orders the module list, not probe completion — `pm6150_chgr_minimal` queries the gauge's PSY at insmod time, which races against `qcom_qg` registering it. The `pm6150-chgr-late.service` unit waits for `/sys/class/power_supply/qcom_qg` to appear, then modprobes — guaranteed-good ordering.
