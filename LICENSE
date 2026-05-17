@@ -1,0 +1,11 @@
+GNU GENERAL PUBLIC LICENSE
+                       Version 2, June 1991
+
+ Copyright (C) 1989, 1991 Free Software Foundation, Inc.,
+ 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ Everyone is permitted to copy and distribute verbatim copies
+ of this license document, but changing it is not allowed.
+
+(Standard GPL-2.0 text; see https://www.gnu.org/licenses/gpl-2.0.txt for the
+canonical version. All source files in this repository carry the SPDX
+identifier `GPL-2.0` or `GPL-2.0-only` to match the Linux kernel.)

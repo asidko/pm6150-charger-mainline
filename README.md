@@ -1,0 +1,131 @@
+# pm6150-charger-mainline
+
+**Fixes "battery drains while plugged in" on Qualcomm PM6150 phones running mainline Linux** (postmarketOS, `miatoll`, `sunfish`). Adds a working `STATUS=Charging` to a `qcom_qg` fuel gauge that defaults to `Unknown`, and writes the PMIC's SMB5 init sequence so the phone actually pulls real current from the USB input — not just the SDP-fallback 500 mA.
+
+<p align="center">
+  <img src="docs/img/charging-icon.png" width="320" alt="GNOME Power panel showing 74% charging, time to full 1h57m"/>
+  <br/>
+  <em>After install: direction, percentage, and time-to-full populate. Before: <code>battery-missing-symbolic</code>, status <code>Unknown</code>, battery losing charge while plugged.</em>
+</p>
+
+## What was broken on stock mainline
+
+- No driver bound to PM6150's SMB5 peripherals (`chgr@1000`, `usb_chgpth@1300`, …). Bootloader leaves ICL at SDP-fallback ≈ 500 mA, below screen-on draw, so the battery drains while plugged in.
+- `qcom_qg.c` is a pure fuel gauge — it returns `POWER_SUPPLY_STATUS_UNKNOWN`. UPower sees `joyeuse charging` as state=unknown and shows `battery-missing-symbolic`.
+
+## What this fixes
+
+| Component | What it does |
+|---|---|
+| `kernel/pm6150_chgr_minimal/` | Writes the 9-register SMB5 init sequence on every plug-in. Terminates at 100 % capacity. Suspends USBIN ≥ 50 °C. |
+| `kernel/joyeuse_battery_shim/` | Synthesises a `battery` PSY with correct `STATUS` from typec role + gauge current direction. Flips current sign to Linux convention so UPower's icon is honest. |
+| `patches/0001-…qcom_qg-expose-SCOPE-Device.patch` | 4-line in-tree patch. Moves the raw fuel gauge to peripheral scope so it stops being counted as a second system battery. |
+
+## Install (precompiled — fastest)
+
+> **Match your kernel exactly.** The precompiled `.ko` files in the release target `linux-postmarketos-qcom-sm7125 6.14.7-r0` (`uname -r` = `6.14.7-sm7125`). Anything else → vermagic mismatch → build from source instead.
+
+Grab the three `.ko` files from [`releases/latest`](https://github.com/asidko/pm6150-charger-mainline/releases/latest):
+
+```bash
+KREL=$(uname -r)                        # must be 6.14.7-sm7125
+sudo install -m644 joyeuse_battery_shim.ko   /lib/modules/$KREL/extra/
+sudo install -m644 pm6150_chgr_minimal.ko    /lib/modules/$KREL/extra/
+sudo install -m644 qcom_qg.ko.patched        /lib/modules/$KREL/kernel/drivers/power/supply/qcom_qg.ko
+sudo depmod -a
+sudo modprobe -r qcom_qg
+sudo modprobe qcom_qg
+sudo modprobe joyeuse_battery_shim
+sudo modprobe pm6150_chgr_minimal
+
+# persist across reboots
+echo joyeuse_battery_shim | sudo tee /etc/modules-load.d/joyeuse-battery.conf
+echo pm6150_chgr_minimal  | sudo tee /etc/modules-load.d/pm6150-charger.conf
+echo 'options pm6150_chgr_minimal icl_ma=1800 fcc_ma=2000' \
+    | sudo tee /etc/modprobe.d/pm6150-charger.conf
+```
+
+Module load order matters: `qcom_qg` → `joyeuse_battery_shim` → `pm6150_chgr_minimal`. The shim's `MODULE_SOFTDEP` records it; explicit sequenced `modprobe` is the belt-and-suspenders form above.
+
+**Try it safely first.** Load `pm6150_chgr_minimal` with `enable_writes=0` to do a read-only register snapshot and confirm SPMI access before any writes:
+
+```bash
+sudo modprobe pm6150_chgr_minimal enable_writes=0
+sudo dmesg | grep pm6150_chgr | tail -25     # see the full register state
+sudo modprobe -r pm6150_chgr_minimal
+sudo modprobe pm6150_chgr_minimal            # writes-enabled by default
+```
+
+For any other PM6150 device or kernel version → [`docs/REBUILD_AFTER_KERNEL_UPGRADE.md`](docs/REBUILD_AFTER_KERNEL_UPGRADE.md).
+
+## Verify it worked
+
+```bash
+cat /sys/class/power_supply/battery/status         # Charging
+cat /sys/class/power_supply/qcom_qg/current_now    # negative when charging (-700000ish µA)
+cat /sys/class/power_supply/qcom_qg/scope          # Device
+upower -i /org/freedesktop/UPower/devices/DisplayDevice | grep -E "state|icon|empty|full"
+# state: charging
+# time to full: 2.1 hours
+# icon-name: 'battery-full-charging-symbolic'
+sudo dmesg | grep "pm6150_chgr: SMB5 init"          # one line per plug-in
+```
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| `modprobe: Exec format error` | Kernel version doesn't match the release. Rebuild from source, see REBUILD doc. |
+| `modprobe: could not find module` | Forgot `depmod -a` after copying into `/lib/modules/…/extra/`. |
+| Status flips Charging → Discharging despite cable in | Source is SDP-only or PD didn't negotiate. Even our 1.8 A ICL can't pull more than the source advertises. Try a known-good PD or BC1.2 charger. |
+| UPower still shows `state: unknown` | The `qcom_qg.ko` you loaded isn't the patched one. Re-check `cat /sys/class/power_supply/qcom_qg/scope` — must return `Device`. |
+| Current draw stuck near 500 mA | `USBIN_MODE_CHG` got cleared; check `sudo dmesg | grep "drift detected"` — drift recovery should re-apply within 5 s. |
+
+## Module knobs
+
+```
+icl_ma=1800              USB input current limit (50 mA steps; max 3000)
+fcc_ma=2000              battery fast-charge current target
+term_capacity=100        suspend USBIN at this capacity (101 disables)
+temp_throttle_dc=500     suspend USBIN above this temp (500 = 50.0 °C)
+enable_writes=true       set 0 for read-only / snapshot-only mode
+```
+
+Tune live: `echo 1500 | sudo tee /sys/module/pm6150_chgr_minimal/parameters/icl_ma`, then `modprobe -r pm6150_chgr_minimal && modprobe pm6150_chgr_minimal` to re-apply.
+
+## Status
+
+- ✅ Battery icon + percentage + time-to-full
+- ✅ Charging direction icon (lightning bolt)
+- ✅ Actual VBUS draw ≈ 700–750 mA at 5 V (vs. 500 mA SDP trickle before)
+- ✅ Termination at 100 % SoC, thermal suspend at 50 °C — verified live
+- ✅ Plug/unplug cycle robust — re-applies SMB5 init within 1 s of plug
+- ✅ Survives reboot via `modules-load.d`
+- ❌ PD-negotiated higher voltage (5 V → 9 V/12 V/20 V) — blocked on upstream `qcom_pmic_typec` PD policy
+- ❌ Hardware JEITA — deferred (needs IIO thermistor plumbing)
+- ❌ Upstreamable shape — current modules are OOT bus-walk; platform_driver rewrite is future work
+
+## Supported devices
+
+Tested: **Xiaomi Redmi Note 9 Pro Global** (`joyeuse`, SM7125 + PM6150).
+Expected to work, **unverified — PRs with dmesg welcome**:
+
+- The rest of the `miatoll` family (Redmi Note 9S / Note 9 Pro / Note 9 Pro Max / Note 10 Lite / POCO M2 Pro)
+- Google Pixel 4a (`sunfish`, SM7150 + PM6150) — the hardcoded TCPM PSY suffix in `joyeuse_battery_shim.c` may need adjusting.
+- Other PM6150-class boards (Nothing Phone 1 carries PM6150L; needs base-offset tweaks).
+
+## How it works
+
+- [`docs/REGISTER_SEQUENCE.md`](docs/REGISTER_SEQUENCE.md) — the 9 register writes, addresses, bit semantics, ordering constraints. Includes the **`USBIN_MODE_CHG` bit-polarity trap** that nearly killed this project.
+- [`docs/DESIGN_DECISIONS.md`](docs/DESIGN_DECISIONS.md) — paths tried, paths ruled out, what each senior reviewer caught. Read this before re-walking the "is `qcom_battmgr` the answer?" trail.
+- [`docs/REBUILD_AFTER_KERNEL_UPGRADE.md`](docs/REBUILD_AFTER_KERNEL_UPGRADE.md) — kernel-bump rebuild procedure, including the `LOCALVERSION=` env trick.
+
+## Related
+
+- Upstream reference — Casey Connolly's `qcom_smbx` series (rename of `qcom_pmi8998_charger`) is the closest in-tree analogue and the template for an eventual upstream rewrite.
+- Downstream reference — register sequence is lifted from `qpnp-smb5`'s `smblib_icl_override(SW_OVERRIDE_HC_MODE)` in [`MiCode/Xiaomi_Kernel_OpenSource@curtana-q-oss`](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/tree/curtana-q-oss/drivers/power/supply/qcom).
+- Companion device-specific repo — [`asidko/redmi-note-9s-postmarketos`](https://github.com/asidko/redmi-note-9s-postmarketos) — `miatoll`-specific install / backup / restore notes for postmarketOS.
+
+## License
+
+GPL-2.0, matching the Linux kernel.

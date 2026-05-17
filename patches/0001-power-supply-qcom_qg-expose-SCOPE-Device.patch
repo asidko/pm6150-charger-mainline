@@ -1,0 +1,47 @@
+From: pm6150-charger-mainline contributors
+Subject: [PATCH] power: supply: qcom_qg: expose POWER_SUPPLY_PROP_SCOPE = Device
+
+The `qcom_qg` fuel-gauge driver is paired (out-of-tree) with a
+synthetic "battery" power_supply that exposes a correct STATUS
+computed from charger and Type-C state. Without this patch, UPower
+sees two batteries (qcom_qg + the shim) and shows them both in the
+Settings → Power panel; the aggregated DisplayDevice also leaks
+qcom_qg's STATUS=Unknown into the icon decision.
+
+Declaring qcom_qg as scope=Device makes UPower 1.91+ treat it as a
+peripheral battery (like a Bluetooth mouse) and skip it from system
+battery aggregation. The synthetic battery PSY then owns the user-
+facing state cleanly.
+
+This is a 4-line change with no functional impact on the gauge
+readouts. Apply on top of sm7125-mainline/linux branch `linux-6.14.7`
+(or any tree carrying drivers/power/supply/qcom_qg.c).
+
+Signed-off-by: <fill-in>
+---
+ drivers/power/supply/qcom_qg.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/power/supply/qcom_qg.c b/drivers/power/supply/qcom_qg.c
+--- a/drivers/power/supply/qcom_qg.c
++++ b/drivers/power/supply/qcom_qg.c
+@@ -102,6 +102,7 @@ static int qcom_qg_get_capacity(struct qcom_qg_chip *chip, int *val)
+
+ static enum power_supply_property qcom_qg_props[] = {
+ 	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_SCOPE,
+ 	POWER_SUPPLY_PROP_TECHNOLOGY,
+ 	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
+ 	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
+@@ -127,6 +128,9 @@ static int qcom_qg_get_property(struct power_supply *psy,
+ 	case POWER_SUPPLY_PROP_STATUS:
+ 		val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
+ 		break;
++	case POWER_SUPPLY_PROP_SCOPE:
++		val->intval = POWER_SUPPLY_SCOPE_DEVICE;
++		break;
+ 	case POWER_SUPPLY_PROP_TECHNOLOGY:
+ 		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
+ 		break;
+--
+2.54.0
