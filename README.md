@@ -10,17 +10,17 @@
 
 ## Status
 
-- ✅ Battery icon + percentage + time-to-full
-- ✅ Charging direction icon (lightning bolt)
-- ✅ Actual VBUS draw ≈ 700–750 mA at 5 V (vs. 500 mA SDP trickle before)
-- ✅ Termination at 100 % SoC, hot-side USBIN suspend at 50 °C — verified live
-- ✅ Software JEITA: graded FCC down-scaling in cold (≤ 10 °C), cool (≤ 15 °C) and warm (≥ 45 °C) bands
-- ✅ Plug/unplug cycle robust — re-applies SMB5 init within 1 s of plug
-- ✅ Survives reboot via `modules-load.d` + `pm6150-chgr-late.service` (no boot-time race against `qcom_qg` probe)
-- ❌ PD-negotiated 9 V / 12 V — DT patch designed and verified, but blocked at bootloader level: U-Boot embeds the DTB at build time, and `systemd-boot`'s `devicetree` override silently no-ops on this U-Boot. Needs a U-Boot rebuild. Full path in [`docs/PD_NEGOTIATION_FIX.md`](docs/PD_NEGOTIATION_FIX.md). Default 5 V / 1.8 A BC1.2 path works without it.
-- ❌ PD-negotiated 20 V — deliberately not enabled (PM6150's SMB5 input is rated ~13 V)
+- ✅ Battery icon, percentage, time-to-full populate (UPower reports `state: charging`)
+- ✅ Real VBUS draw ≈ 700–750 mA at 5 V (vs. 500 mA SDP trickle on stock mainline)
+- ✅ Five-band software JEITA: cold ≤ 10 °C (25 % FCC), cool ≤ 15 °C (50 %), normal, warm ≥ 45 °C (50 %), hot ≥ 50 °C (charging off, USBIN stays live)
+- ✅ OCV-corrected capacity from the OEM joyeuse battery curve — recovers qg's coulomb counter when it locks low after deep-discharge cycles
+- ✅ Termination at 100 % SoC, backed by SMB5 hardware ITERM
+- ✅ Survives reboot via `modules-load.d` + `pm6150-chgr-late.service` (avoids the `qcom_qg`-probe race)
+- ✅ Module unload restores PMIC defaults
+- ❌ PD-negotiated 9 V / 12 V — blocked at U-Boot DTB level, see [`docs/PD_NEGOTIATION_FIX.md`](docs/PD_NEGOTIATION_FIX.md). Default 5 V / 1.8 A BC1.2 path works without it.
+- ❌ PD-negotiated 20 V — deliberately not enabled (PM6150's SMB5 input rated ~13 V)
 - ❌ Hardware JEITA — deferred (needs IIO thermistor plumbing); software bands cover ≈ 99 % of users
-- ❌ Upstreamable shape — current modules are OOT bus-walk; planned contribution is via Casey Connolly's `qcom_smbx`, see [`docs/UPSTREAM_HANDOFF.md`](docs/UPSTREAM_HANDOFF.md)
+- ❌ Upstreamable shape — current modules are OOT bus-walk; planned contribution path: Casey Connolly's `qcom_smbx`, see [`docs/UPSTREAM_HANDOFF.md`](docs/UPSTREAM_HANDOFF.md)
 
 ## What was broken on stock mainline
 
@@ -31,9 +31,9 @@
 
 | Component | What it does |
 |---|---|
-| `kernel/pm6150_chgr_minimal/` | Writes the 9-register SMB5 init sequence on every plug-in. Terminates at 100 % capacity. Suspends USBIN ≥ 50 °C. Adds software JEITA: down-scales FCC in cold / cool / warm bands. |
-| `kernel/joyeuse_battery_shim/` | Synthesises a `battery` PSY with correct `STATUS` from typec role + gauge current direction. Flips current sign to Linux convention so UPower's icon is honest. |
-| `patches/0001-…qcom_qg-expose-SCOPE-Device.patch` | 4-line in-tree patch. Moves the raw fuel gauge to peripheral scope so it stops being counted as a second system battery. |
+| `kernel/pm6150_chgr_minimal/` (v0.3) | Fires the SMB5 init sequence on every plug-in, sets a static 1.8 A ICL and 2 A FCC, terminates at 100 %. Five-band JEITA including a hot zone that toggles charging off while leaving USBIN powered. Hot-cell-plug race fixed via a zone-aware policy step under the apply lock. |
+| `kernel/joyeuse_battery_shim/` (v0.2) | Synthesises a `battery` PSY with honest `STATUS` from typec role + current sign. Adds OCV-based capacity correction: computes a live OCV from `V_now + I·R_int` (R_int from the OEM `qcom,pc-temp-z1-lut`), maps it through the OEM joyeuse SoC-OCV-temperature curve. One-way, rate-limited, heavily gated. |
+| `patches/0001-…qcom_qg-expose-SCOPE-Device.patch` | 4-line in-tree patch — moves the raw fuel gauge to peripheral scope so it stops being counted as a second system battery. |
 
 ## Install (precompiled — fastest)
 
@@ -101,22 +101,39 @@ sudo dmesg | grep "pm6150_chgr: SMB5 init"          # one line per plug-in
 
 ## Module knobs
 
+`pm6150_chgr_minimal` (v0.3):
+
 ```
-icl_ma=1800              USB input current limit (50 mA steps; max 3000)
+icl_ma=1800              USB input current limit (50 mA steps)
 fcc_ma=2000              battery fast-charge current target
 term_capacity=100        suspend USBIN at this capacity (101 disables)
-temp_throttle_dc=500     suspend USBIN above this temp (500 = 50.0 °C)
+temp_hot_dc=500          enter JEITA hot zone at ≥ 50.0 °C; CHARGING_ENABLE off
+                         in this zone, USBIN stays live (999 disables hot zone)
 temp_warm_dc=450         enter JEITA warm zone (FCC reduced) at ≥ 45.0 °C
 temp_cool_dc=150         enter JEITA cool zone at ≤ 15.0 °C
 temp_cold_dc=100         enter JEITA cold zone at ≤ 10.0 °C
-fcc_warm_pct=50          FCC scale in warm zone (% of fcc_ma)
+fcc_hot_pct=0            FCC scale in hot zone (% of fcc_ma; 0 = charging off)
+fcc_warm_pct=50          FCC scale in warm zone
 fcc_cool_pct=50          FCC scale in cool zone
 fcc_cold_pct=25          FCC scale in cold zone
 temp_zone_hyst_dc=20     hysteresis on JEITA zone exits (2.0 °C)
 enable_writes=true       set 0 for read-only / snapshot-only mode
 ```
 
-Tune live: `echo 1500 | sudo tee /sys/module/pm6150_chgr_minimal/parameters/icl_ma`, then `modprobe -r pm6150_chgr_minimal && modprobe pm6150_chgr_minimal` to re-apply.
+`joyeuse_battery_shim` (v0.2):
+
+```
+qg_current_sign=-1       multiplier on qcom_qg CURRENT_NOW (qg-raw → kernel)
+ocv_correct_enabled=1    enable OCV-based capacity correction (0 disables)
+ocv_i_quiet_ua=300000    OCV only trusted when |current| < this (default 300 mA)
+ocv_disagree_pp=15       raw-vs-OCV gap that triggers correction (pp)
+ocv_max_step_pp=3        max pp the corrected value advances per query
+ocv_temp_min_dc=50       disable correction below this temp (5.0 °C)
+ocv_temp_max_dc=500      disable correction above this temp (50.0 °C)
+ocv_plug_holdoff_ms=30000 suppress correction this long after a plug edge
+```
+
+Tune live, e.g.: `echo 1500 | sudo tee /sys/module/pm6150_chgr_minimal/parameters/icl_ma`. Static module-param changes that affect the apply sequence require a module reload to take effect.
 
 ## Supported devices
 
