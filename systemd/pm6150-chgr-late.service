@@ -1,0 +1,13 @@
+[Unit]
+Description=Load pm6150_chgr_minimal after qcom_qg fuel-gauge appears
+After=systemd-modules-load.service
+ConditionPathExists=/lib/modules/%v/extra/pm6150_chgr_minimal.ko
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/bin/sh -c "for i in $(seq 1 50); do [ -e /sys/class/power_supply/qcom_qg ] && exit 0; sleep 0.2; done; exit 1"
+ExecStart=/sbin/modprobe pm6150_chgr_minimal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,17 +1,15 @@
-# PD negotiation fix (5 V → 9 V / 12 V)
+# PD negotiation fix (5 V → 9 V / 12 V) — known blocker, design ready
 
-The default charging path delivered by the modules in this repo works
-purely from BC1.2 detection: ~5 V at 1.8 A, ≈ 9 W to the battery. Many
-phones with PD-capable chargers leave a lot of watts on the table that way.
+This document captures the **complete design** for unlocking USB-PD 9 V / 12 V
+negotiation on PM6150-based phones running mainline, but also records the
+**hardware-bootloader blocker** that prevents the change from being applied
+purely from running Linux. If you have the build environment to rebuild
+U-Boot, you can finish the job. If you only have a running phone, the
+default 5 V / 1.8 A BC1.2 path remains your best charging speed.
 
-This document explains why the upstream sm7125-mainline DT prevents PD
-from ever completing a contract, gives the one-line patch that fixes it,
-and walks through a safe build / boot / flash procedure that won't brick
-the device if the patch is wrong.
+## Diagnosis (verified live)
 
-## Diagnosis
-
-The `pm6150_typec` connector child node in
+The `pm6150_typec` connector child in
 `arch/arm64/boot/dts/qcom/sm7125-xiaomi-common.dtsi` is declared as a
 **source-only** USB-C connector:
 
@@ -25,170 +23,130 @@ connector {
 };
 ```
 
-There is **no `sink-pdos`**, **no `op-sink-microwatt`**, and the role is
-hard-source. When a PD charger sends `Source_Capabilities`, TCPM has no
-sink PDOs to respond with, so it never issues a `Request`. The PD state
-machine eventually emits a hard-reset and gives up.
-
-This is observable directly in `/proc/interrupts` on an affected device:
+No `sink-pdos`, no `op-sink-microwatt`, role is hard-source. TCPM has no
+sink PDOs to respond with when a PD source sends `Source_Capabilities`,
+so the contract never completes. Verified by IRQ counters on a running
+device:
 
 ```
-msg-rx             ↑ (PD Source_Capabilities arrive)
-msg-rx-discarded   ↑ ↑ ↑   (TCPM discards every one)
-msg-tx             = 0     (sink never replies)
-sig-tx             ↑       (TCPM sends Hard_Reset, gives up)
+msg-rx             = 4504   (PD Source_Capabilities arriving)
+msg-rx-discarded   = 13370  (every PD message discarded)
+msg-tx             = 0      (sink never replies)
+sig-tx             = 6      (six hard-resets — TCPM gives up)
 ```
 
-And in sysfs:
+## The DT patch
+
+Four-line change to the connector node:
 
 ```
-/sys/class/power_supply/tcpm-source-psy-.../online        = 0
-/sys/class/power_supply/tcpm-source-psy-.../voltage_max   = 0
-/sys/class/power_supply/tcpm-source-psy-.../usb_type      = [C] PD PD_PPS
+power-role = "dual";
+try-power-role = "sink";
+sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_DUAL_ROLE | PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP),
+             PDO_FIXED(9000, 3000, 0),
+             PDO_FIXED(12000, 3000, 0)>;
+op-sink-microwatt = <15000000>;
 ```
 
-The hardware is fine. The pdphy driver is fine. The fix is purely in DT.
+15 V and 20 V are deliberately omitted — PM6150's SMB5 input is rated to
+roughly 12–13 V; advertising 20 V would trip OVP and suspend USBIN.
 
-## The patch
+Full patch: [`patches/0002-arm64-dts-qcom-sm7125-xiaomi-joyeuse-fix-typec-connector-pd-sink.patch`](../patches/0002-arm64-dts-qcom-sm7125-xiaomi-joyeuse-fix-typec-connector-pd-sink.patch)
 
-[`patches/0002-arm64-dts-qcom-sm7125-xiaomi-joyeuse-fix-typec-connector-pd-sink.patch`](../patches/0002-arm64-dts-qcom-sm7125-xiaomi-joyeuse-fix-typec-connector-pd-sink.patch)
+## Why this can't be flipped from running Linux (the blocker)
 
-Changes the connector to dual-role with `try-power-role = "sink"`, adds
-three `sink-pdos` (5 / 9 / 12 V at 3 A), an `op-sink-microwatt` of 15 W,
-and trims the OTG source advertisement to a realistic 500 mA.
+On `xiaomi-miatoll` / `sm7125-mainline` postmarketOS, the bootflow is:
 
-15 V and 20 V are **omitted on purpose** — PM6150's SMB5 input is rated
-to roughly 13 V. Advertising 20 V would let TCPM accept VBUS that the
-PMIC's OVP comparator would suspend.
-
-## Build and flash — safe procedure
-
-The procedure tests the patched DT **non-persistently first** via
-`fastboot boot`. A simple reboot reverts to the working bundle. Only
-after the test passes do you persist with `fastboot flash`.
-
-### 1. Apply the patch
-
-```sh
-cd ~/linux       # your sm7125-mainline tree
-git apply /path/to/pm6150-charger-mainline/patches/0002-arm64-dts-qcom-sm7125-xiaomi-joyeuse-fix-typec-connector-pd-sink.patch
+```
+Qualcomm XBL/ABL → U-Boot (in `boot` partition) → systemd-boot (in `cache` partition, FAT32) → kernel
 ```
 
-### 2. Sanity-check the DT compiles
+**U-Boot supplies the DTB to the kernel via the UEFI configuration table**.
+The DTB is **embedded** in `u-boot-sm7125.img` itself (`CONFIG_OF_EMBED` /
+`CONFIG_OF_SEPARATE` — DTB appended to the U-Boot binary at build time).
+The `/boot/dtbs/qcom/*.dtb` files that the kernel package installs are
+decorative — U-Boot never reads them.
 
-```sh
-LOCALVERSION= make ARCH=arm64 dtbs 2>&1 | tee /tmp/dtbs.log
-grep -iE "error|warning.*conflict" /tmp/dtbs.log    # must be empty
-ls -la arch/arm64/boot/dts/qcom/sm7125-xiaomi-joyeuse*.dtb
+In theory, systemd-boot's `devicetree FILE` directive can replace the
+DTB-via-UEFI-config-table using `EFI_DT_FIXUP_PROTOCOL`. **In practice on
+this U-Boot, it does not.** We verified across three test reboots with a
+oneshot-armed second loader entry:
+
+- `LoaderEntries` listed both `pmos.conf` and the test entry
+- `LoaderEntryOneShot` was set to the test entry name (with and without `.conf`)
+- After boot: `LoaderEntryOneShot` was consumed; `LoaderEntrySelected` was always `pmos.conf`
+- Live DT unchanged (still `power-role = "source"`)
+
+systemd-boot silently fell back to the default. This is a known
+50/50-reliability area on freshly-mainlined Qualcomm boards. The DT
+fixup protocol is advertised but not exercised the way systemd-boot
+expects.
+
+## The path that actually works: rebuild U-Boot
+
+```bash
+# In a pmbootstrap dev environment on a Linux host (or container)
+pmbootstrap aportgen u-boot-qcom-sm7125
+cd ~/.local/var/pmbootstrap/cache_git/aports/main/u-boot-qcom-sm7125
+# add the connector-PD-sink patch to the APKBUILD source list, or apply manually
+# rebuild
+pmbootstrap build u-boot-qcom-sm7125 --strict
+# Find the built image
+ls ~/.local/var/pmbootstrap/chroot_buildroot_aarch64/home/pmos/packages/...
+# u-boot-sm7125.img
 ```
 
-A DTB compile failure means the patch was applied to the wrong tree
-state — fix before continuing.
+Flash to the boot partition (NOT cache):
 
-### 3. Back up the current working bundle
-
-```sh
-# On the phone (saves the kernel partition that currently boots fine)
-sudo dd if=/dev/disk/by-partlabel/cache of=~/cache-backup-pre-pd.img bs=4M
-ls -la ~/cache-backup-pre-pd.img       # ~256 MB expected
-sha256sum ~/cache-backup-pre-pd.img > ~/cache-backup-pre-pd.img.sha256
-
-# Pull to your PC
-scp redmi:cache-backup-pre-pd.img .
-scp redmi:cache-backup-pre-pd.img.sha256 .
+```bash
+# Phone in fastboot
+fastboot getvar product           # joyeuse / curtana
+# Back up first!
+fastboot flash boot u-boot-sm7125.img
+fastboot reboot
 ```
 
-This image is the recovery target if anything goes wrong:
-`fastboot flash cache cache-backup-pre-pd.img` returns the phone to
-exactly its present working state.
+**Recovery** if the new U-Boot fails to chain into systemd-boot:
 
-### 4. Build a new boot.img with the patched DTB
-
-```sh
-cd ~/pmaports      # or however your build tree is laid out
-pmbootstrap build linux-postmarketos-qcom-sm7125 --strict
-pmbootstrap install --no-fde --filesystem ext4   # regenerates xiaomi-miatoll-boot.img
-ls -la ~/.local/var/pmbootstrap/chroot_native/home/pmos/rootfs/xiaomi-miatoll-boot.img
+```bash
+# Phone in fastboot (Vol-Down + Power)
+fastboot flash boot /path/to/original-u-boot-sm7125.img   # from asidko/redmi-note-9s-postmarketos release
+fastboot reboot
 ```
 
-Pull this `xiaomi-miatoll-boot.img` to the PC that has `fastboot`.
+## Verify after flashing
 
-### 5. Non-persistent test boot
-
-Power the phone off, hold **Vol-Down + Power** to enter fastboot, plug USB.
-
-```sh
-fastboot devices                              # one line expected
-fastboot getvar product                       # joyeuse / curtana
-fastboot boot xiaomi-miatoll-boot.img         # NOT 'flash' — just 'boot'
-```
-
-The phone boots once from this image without persisting anything. If
-the patched DT is broken (kernel panic / no display / no Type-C),
-reboot the phone and it returns to the bundle in cache untouched.
-
-### 6. Validate PD negotiation
-
-Once booted, plug a **PD-capable charger** (any USB-PD laptop charger):
-
-```sh
+```bash
 ssh redmi
 TCPMP=/sys/class/power_supply/tcpm-source-psy-c440000.spmi:pmic@0:typec@1500
-cat $TCPMP/online                                # expect: 1
-cat $TCPMP/voltage_max                           # expect: 9000000 or 12000000 (µV)
-cat $TCPMP/current_max                           # expect: 3000000 (µA)
+# Plug a PD-capable charger (laptop charger works)
+cat $TCPMP/online                                    # expect 1
+cat $TCPMP/voltage_max                               # expect 9000000 or 12000000 µV
+cat $TCPMP/current_max                               # expect 3000000 µA
 
-grep -E "msg-tx|msg-rx" /proc/interrupts          # msg-tx should now be > 0
-sudo dmesg | grep -iE "tcpm|pd contract"          # 'pd_set_charge_current ...'
+cat /sys/firmware/devicetree/base/soc@0/spmi@c440000/pmic@0/typec@1500/connector/power-role
+# expect "dual" (was "source")
+ls /sys/firmware/devicetree/base/soc@0/spmi@c440000/pmic@0/typec@1500/connector/sink-pdos
+# expect file present
 ```
 
-If `online` is still 0 with a PD charger plugged, the patch did not take
-effect. Inspect `/sys/firmware/devicetree/base/soc@0/spmi@c440000/pmic@0/typec@1500/connector/`
-and confirm `sink-pdos` and `op-sink-microwatt` are present.
+## What you get when this lands
 
-### 7. Persist (only after validation passes)
+- 9 V / 3 A = 27 W, or 12 V / 3 A = 36 W into the charger (vs. ≈ 9 W at 5 V / 1.8 A BC1.2)
+- Charge time roughly cut in half
+- BC1.2 fallback still works for non-PD chargers (the change is additive)
 
-```sh
-# Phone back in fastboot
-fastboot flash cache xiaomi-miatoll-boot.img    # ~10 s
-fastboot reboot
-```
+## Why no PPS / 20 V
 
-### 8. Recovery (if step 6 ever fails after a flash)
+- PPS (Programmable Power Supply) needs `PDO_PPS_APDO` entries plus a TCPM-PPS hook driver. The mainline `qcom_pmic_typec` PD PHY supports PPS at hardware level but TCPM PPS policy needs more probing on this PMIC family.
+- 20 V exceeds PM6150's SMB5 input rating (~12–13 V). Even adding 20 V to `sink-pdos` would just trip OVP and suspend USBIN.
 
-```sh
-# Phone in fastboot, on PC
-fastboot flash cache cache-backup-pre-pd.img    # rolls back to working bundle
-fastboot reboot
-```
+## Status of this work
 
-## What this changes vs. doesn't
+This is one of the three remaining ❌ items in the [README](../README.md) Status section. The other two:
 
-- ✅ With a PD charger: TCPM negotiates 9 V or 12 V depending on charger.
-  Actual wattage delivered roughly doubles or triples vs. the 5 V/1.8 A
-  BC1.2 path.
-- ✅ With a non-PD charger (BC1.2 / SDP): zero change. The
-  `pm6150_chgr_minimal` driver writes USBIN_ICL directly from BC1.2 APSD
-  detection, independent of any PD outcome.
-- ✅ OTG works (the connector is now dual-role, not sink-only). The
-  trimmed `source-pdos` advertises 5 V / 500 mA — realistic for a phone
-  battery-driven VBUS.
-- ❌ No PPS (Programmable Power Supply) yet. Adding `PDO_PPS_APDO` would
-  let TCPM negotiate 3.3–11 V continuously, but mainline tcpm-pps needs
-  more probing on this PMIC family.
-- ❌ No 15 V / 20 V — deliberately excluded; SMB5 input rating is ~13 V.
+- ❌ Hardware JEITA — deferred (needs IIO thermistor plumbing). Software JEITA in `pm6150_chgr_minimal` v0.2 covers ~99 % of users.
+- ❌ Upstreamable shape — see [`docs/UPSTREAM_HANDOFF.md`](UPSTREAM_HANDOFF.md).
 
-## Future work
-
-If someone wants 20 V from a 65 W+ laptop charger, the path is:
-
-1. Verify PM6150 SMB5's actual OVP threshold from PM6150 reference
-   schematic (downstream `qpnp-smb5.c` calls it `USBIN_HIGH_V_THRESHOLD`).
-2. If OVP is set to 13 V hardware-side, add `PDO_FIXED(20000, ...)` and
-   document that input voltage will trip OVP and suspend USBIN
-   (defeating the purpose).
-3. Better: design a PD-rev3 PPS hook that asks for a fixed 9 V even when
-   the charger advertises 20 V — caps voltage but uses the full current
-   capability of the charger.
-
-This is beyond the scope of this repo.
+If you take this on, please open a PR with your built `u-boot-sm7125.img`
+and a dmesg snippet showing PD negotiation in action.

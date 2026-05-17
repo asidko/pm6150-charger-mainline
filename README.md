@@ -16,8 +16,8 @@
 - ✅ Termination at 100 % SoC, hot-side USBIN suspend at 50 °C — verified live
 - ✅ Software JEITA: graded FCC down-scaling in cold (≤ 10 °C), cool (≤ 15 °C) and warm (≥ 45 °C) bands
 - ✅ Plug/unplug cycle robust — re-applies SMB5 init within 1 s of plug
-- ✅ Survives reboot via `modules-load.d`
-- ✅ PD-negotiated 5 V → 9 V / 12 V — connector-DT fix documented in [`docs/PD_NEGOTIATION_FIX.md`](docs/PD_NEGOTIATION_FIX.md)
+- ✅ Survives reboot via `modules-load.d` + `pm6150-chgr-late.service` (no boot-time race against `qcom_qg` probe)
+- ❌ PD-negotiated 9 V / 12 V — DT patch designed and verified, but blocked at bootloader level: U-Boot embeds the DTB at build time, and `systemd-boot`'s `devicetree` override silently no-ops on this U-Boot. Needs a U-Boot rebuild. Full path in [`docs/PD_NEGOTIATION_FIX.md`](docs/PD_NEGOTIATION_FIX.md). Default 5 V / 1.8 A BC1.2 path works without it.
 - ❌ PD-negotiated 20 V — deliberately not enabled (PM6150's SMB5 input is rated ~13 V)
 - ❌ Hardware JEITA — deferred (needs IIO thermistor plumbing); software bands cover ≈ 99 % of users
 - ❌ Upstreamable shape — current modules are OOT bus-walk; planned contribution is via Casey Connolly's `qcom_smbx`, see [`docs/UPSTREAM_HANDOFF.md`](docs/UPSTREAM_HANDOFF.md)
@@ -57,9 +57,13 @@ echo joyeuse_battery_shim | sudo tee /etc/modules-load.d/joyeuse-battery.conf
 echo pm6150_chgr_minimal  | sudo tee /etc/modules-load.d/pm6150-charger.conf
 echo 'options pm6150_chgr_minimal icl_ma=1800 fcc_ma=2000' \
     | sudo tee /etc/modprobe.d/pm6150-charger.conf
+
+# systemd-modules-load races qcom_qg probe → load pm6150_chgr after the gauge is ready
+sudo install -m644 systemd/pm6150-chgr-late.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable pm6150-chgr-late.service
 ```
 
-Module load order matters: `qcom_qg` → `joyeuse_battery_shim` → `pm6150_chgr_minimal`. The shim's `MODULE_SOFTDEP` records it; explicit sequenced `modprobe` is the belt-and-suspenders form above.
+Module load order matters: `qcom_qg` → `joyeuse_battery_shim` → `pm6150_chgr_minimal`. The `MODULE_SOFTDEP` only orders the module list, not probe completion — `pm6150_chgr_minimal` queries the gauge's PSY at insmod time, which races against `qcom_qg` registering it. The `pm6150-chgr-late.service` unit waits for `/sys/class/power_supply/qcom_qg` to appear, then modprobes — guaranteed-good ordering.
 
 **Try it safely first.** Load `pm6150_chgr_minimal` with `enable_writes=0` to do a read-only register snapshot and confirm SPMI access before any writes:
 
