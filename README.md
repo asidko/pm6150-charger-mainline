@@ -14,6 +14,7 @@
 - ✅ Real VBUS draw ≈ 700–750 mA at 5 V (vs. 500 mA SDP trickle on stock mainline)
 - ✅ Five-band software JEITA: cold ≤ 10 °C (25 % FCC), cool ≤ 15 °C (50 %), normal, warm ≥ 45 °C (50 %), hot ≥ 50 °C (charging off, USBIN stays live)
 - ✅ OCV-corrected capacity from the OEM joyeuse battery curve — recovers qg's coulomb counter when it locks low after deep-discharge cycles
+- ✅ Stable, monotonic-while-charging battery readings (Android-like). EMA smoothing (τ = 15 s default) over the corrected value plus a monotonicity floor that won't let the meter drop while charging or full. Low rail (≤ 15 %) bypasses smoothing so UPower's low/critical warnings fire on time. Panic switch (`shim_passthrough`) forwards raw qg for field debug.
 - ✅ Termination at 100 % SoC, backed by SMB5 hardware ITERM
 - ✅ Survives reboot via `modules-load.d` + `pm6150-chgr-late.service` (avoids the `qcom_qg`-probe race)
 - ✅ Module unload restores PMIC defaults
@@ -32,7 +33,7 @@
 | Component | What it does |
 |---|---|
 | `kernel/pm6150_chgr_minimal/` (v0.3) | Fires the SMB5 init sequence on every plug-in, sets a static 1.8 A ICL and 2 A FCC, terminates at 100 %. Five-band JEITA including a hot zone that toggles charging off while leaving USBIN powered. Hot-cell-plug race fixed via a zone-aware policy step under the apply lock. |
-| `kernel/joyeuse_battery_shim/` (v0.2) | Synthesises a `battery` PSY with honest `STATUS` from typec role + current sign. Adds OCV-based capacity correction: computes a live OCV from `V_now + I·R_int` (R_int from the OEM `qcom,pc-temp-z1-lut`), maps it through the OEM joyeuse SoC-OCV-temperature curve. One-way, rate-limited, heavily gated. |
+| `kernel/joyeuse_battery_shim/` (v0.3) | Synthesises a `battery` PSY with honest `STATUS` from typec role + current sign. OCV-based capacity correction recovers qg from stuck-low states (live OCV from `V_now + I·R_int`, mapped through the OEM joyeuse SoC-OCV-temperature curve, one-way + rate-limited + heavily gated). EMA capacity smoother + monotonicity clamp on top give Android-like stable readings under load. Six runtime-tunable params (`cap_smooth_*`, `cap_mono_*`, `cap_debug`, `shim_passthrough`). |
 | `patches/0001-…qcom_qg-expose-SCOPE-Device.patch` | 4-line in-tree patch — moves the raw fuel gauge to peripheral scope so it stops being counted as a second system battery. |
 
 ## Install (precompiled — fastest)

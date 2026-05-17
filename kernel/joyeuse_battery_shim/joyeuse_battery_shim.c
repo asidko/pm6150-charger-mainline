@@ -22,6 +22,16 @@
  * one-way (bumps up only), heavily gated (quiet current, settled
  * temperature, plug holdoff), and rate-limited so the meter never
  * jumps. Falls through to raw qg whenever any gating condition fails.
+ *
+ * Capacity pipeline: raw qcom_qg CAPACITY is clamped to [0,100], optionally
+ * adjusted by the OCV-based recovery layer (above), then passed through an
+ * EMA smoother (default tau 15 s) and a monotonicity clamp that prevents the
+ * reported value from decreasing while charging or full. Low rail (corrected
+ * <= 15 %) bypasses both smoother and clamp so UPower's low-battery warnings
+ * fire on time. High rail (status == Full or raw >= 99) ensures the meter
+ * reaches 100 % without delay. All capacity-pipeline state lives under
+ * cap_lock. A panic param shim_passthrough forwards raw qcom_qg unchanged
+ * for field debugging.
  */
 
 #include <linux/module.h>
@@ -82,6 +92,39 @@ static int ocv_plug_holdoff_ms = 30000;
 module_param(ocv_plug_holdoff_ms, int, 0644);
 MODULE_PARM_DESC(ocv_plug_holdoff_ms,
 	"window after a plug/unplug edge during which correction is suppressed (default 30000 ms).");
+
+static int cap_smooth_enabled = 1;
+module_param(cap_smooth_enabled, int, 0644);
+MODULE_PARM_DESC(cap_smooth_enabled,
+	"1: smooth POWER_SUPPLY_PROP_CAPACITY via EMA on the OCV-corrected value (default). "
+	"0: forward OCV-corrected value unsmoothed.");
+
+static int cap_smooth_tau_ms = 15000;
+module_param(cap_smooth_tau_ms, int, 0644);
+MODULE_PARM_DESC(cap_smooth_tau_ms,
+	"EMA time constant in milliseconds (default 15000). Floored at 100 internally.");
+
+static int cap_mono_enabled = 1;
+module_param(cap_mono_enabled, int, 0644);
+MODULE_PARM_DESC(cap_mono_enabled,
+	"1: while charging or full, reported capacity never decreases (default). 0: no clamp.");
+
+static int cap_mono_release_ms = 10000;
+module_param(cap_mono_release_ms, int, 0644);
+MODULE_PARM_DESC(cap_mono_release_ms,
+	"Hold the monotonicity floor this many ms after charging stops before releasing "
+	"(default 10000). Rides out brief BC1.2 / PD renegotiation dips.");
+
+static int cap_debug = 0;
+module_param(cap_debug, int, 0644);
+MODULE_PARM_DESC(cap_debug,
+	"1: pr_info_ratelimited every CAPACITY read with raw/corrected/smoothed/floor/result.");
+
+static int shim_passthrough = 0;
+module_param(shim_passthrough, int, 0644);
+MODULE_PARM_DESC(shim_passthrough,
+	"1: panic switch. Forward qcom_qg CAPACITY untouched (no OCV correction, no smoothing, "
+	"no monotonicity clamp). STATUS synthesis is unaffected.");
 
 static struct power_supply *shim_psy;
 static bool shim_published;
@@ -327,16 +370,38 @@ static u32 compute_live_ocv(u32 v_now_uv, s32 i_ua_qg_raw, int temp_dc)
 }
 
 /*
- * Correction state. Guarded by ocv_lock. ocv_last_corrected = -1 means
- * "first call, seed from raw". The rate-limit means the corrected
- * value can move toward the true OCV-derived SoC by at most
- * ocv_max_step_pp per query (typical ~3 pp every 3 s refresh tick).
+ * Capacity-pipeline state. cap_lock guards every field below. The rate-limit
+ * means the corrected value can move toward the true OCV-derived SoC by at
+ * most ocv_max_step_pp per query (typical ~3 pp every 3 s refresh tick).
+ * INT_MIN sentinels mark "uninitialized" so a legitimate value of 0 or -1
+ * is never confused with the unseeded state.
  */
-static DEFINE_MUTEX(ocv_lock);
-static int ocv_last_corrected = -1;
+static DEFINE_MUTEX(cap_lock);
+
+/* OCV-correction state. ocv_last_corrected == INT_MIN means "first call,
+ * seed from raw". */
+static int ocv_last_corrected = INT_MIN;
 static bool ocv_correction_active;
 static ktime_t ocv_last_plug_edge;
 static bool ocv_prev_plugged;
+
+/* EMA smoother state. smoothed_centi_pp holds the smoothed capacity in
+ * centi-percentage-points; INT_MIN means "seed on next call". */
+static s32 smoothed_centi_pp = INT_MIN;
+static ktime_t smooth_last_ktime;
+
+/* Monotonicity-clamp state. clamp_floor == INT_MIN means no floor is in
+ * effect; mono_release_deadline == KTIME_MAX means no pending release. */
+static int clamp_floor = INT_MIN;
+static bool mono_prev_engaged;
+static ktime_t mono_release_deadline = KTIME_MAX;
+
+/* shim_passthrough edge tracking, for re-seeding the pipeline on the
+ * passthrough -> normal transition. */
+static bool prev_passthrough;
+
+/* Last value handed back from POWER_SUPPLY_PROP_CAPACITY (debug only). */
+static int last_reported = INT_MIN;
 
 /*
  * Apply OCV-based capacity correction to a raw qg reading. Bumps the
@@ -366,14 +431,14 @@ static int ocv_correct(int raw_cap, bool plugged, int i_ua_kernel,
 	soc_ocv = atl5020_ocv_to_soc(ocv_mv, temp_dc);
 	gap = soc_ocv - raw_cap;
 
-	mutex_lock(&ocv_lock);
+	mutex_lock(&cap_lock);
 
 	now = ktime_get();
 	if (plugged != ocv_prev_plugged) {
 		ocv_last_plug_edge = now;
 		ocv_prev_plugged = plugged;
 	}
-	if (ocv_last_corrected < 0)
+	if (ocv_last_corrected == INT_MIN)
 		ocv_last_corrected = raw_cap;
 
 	eligible =
@@ -416,7 +481,101 @@ static int ocv_correct(int raw_cap, bool plugged, int i_ua_kernel,
 		out = 100;
 	ocv_last_corrected = out;
 
-	mutex_unlock(&ocv_lock);
+	mutex_unlock(&cap_lock);
+	return out;
+}
+
+/*
+ * Exponential moving average on the OCV-corrected capacity. Operates in
+ * centi-percentage-points (s32) to keep sub-1% resolution invisible to UPower
+ * while preventing quantization drift. Time constant tunable at runtime via
+ * cap_smooth_tau_ms; the EMA alpha is computed in u64 to safely shift by 16.
+ * Snaps (replaces smoothed state with the incoming value) when the input
+ * differs from the current smoothed value by 15 pp or more — handles sudden
+ * legitimate jumps like first-call seed and post-resume.
+ *
+ * Caller must hold cap_lock.
+ */
+static int smooth_capacity(int corrected)
+{
+	ktime_t now = ktime_get_boottime();
+	s32 tau_local = max(100, READ_ONCE(cap_smooth_tau_ms));
+	s32 target_cpp = corrected * 100;
+	s32 diff, out;
+	s64 dt_ms;
+	u32 alpha_q16;
+
+	if (!READ_ONCE(cap_smooth_enabled) || smoothed_centi_pp == INT_MIN) {
+		/* Disabled OR first call: keep state warm so a flip back to enabled is seamless. */
+		smoothed_centi_pp = target_cpp;
+		smooth_last_ktime = now;
+		return corrected;
+	}
+
+	dt_ms = ktime_to_ms(ktime_sub(now, smooth_last_ktime));
+	if (dt_ms < 1)
+		dt_ms = 1;
+	if (dt_ms > (s64)(4 * tau_local))
+		dt_ms = 4 * tau_local;
+
+	diff = target_cpp - smoothed_centi_pp;
+	if (abs(diff) >= 1500) {                /* 15 pp snap */
+		smoothed_centi_pp = target_cpp;
+	} else {
+		alpha_q16 = (u32)(((u64)dt_ms << 16) / ((u64)dt_ms + (u64)tau_local));
+		smoothed_centi_pp += (s32)(((s64)diff * (s64)alpha_q16) >> 16);
+	}
+	smooth_last_ktime = now;
+
+	out = (smoothed_centi_pp + 50) / 100;
+	if (out < 0) out = 0;
+	if (out > 100) out = 100;
+	return out;
+}
+
+/*
+ * Monotonicity floor while charging or full. Engages whenever the charger is
+ * pushing current INTO the battery or STATUS would report Full; releases after
+ * cap_mono_release_ms of continuous non-engagement, so brief BC1.2 / PD
+ * renegotiation dips don't drop the meter. On engagement, the floor latches
+ * the freshly-computed value (NOT a stale last_reported), so a boot-while-
+ * charging seeds the floor correctly on the very first call.
+ *
+ * Caller must hold cap_lock.
+ */
+static int monotonic_clamp(int in, bool plugged, int i_ua_kernel, bool status_full)
+{
+	ktime_t now = ktime_get_boottime();
+	bool engaged;
+	int out = in;
+
+	if (!READ_ONCE(cap_mono_enabled)) {
+		clamp_floor = INT_MIN;
+		mono_release_deadline = KTIME_MAX;
+		mono_prev_engaged = false;
+		return in;
+	}
+
+	engaged = (plugged && i_ua_kernel > CHG_THRESH_UA) || status_full;
+
+	if (engaged && !mono_prev_engaged) {
+		if (clamp_floor == INT_MIN || in > clamp_floor)
+			clamp_floor = in;
+	}
+	if (!engaged && mono_prev_engaged) {
+		s64 hold_ms = max(0, READ_ONCE(cap_mono_release_ms));
+		mono_release_deadline = ktime_add_ms(now, hold_ms);
+	}
+	if (!engaged && mono_release_deadline != KTIME_MAX &&
+	    ktime_compare(now, mono_release_deadline) >= 0) {
+		clamp_floor = INT_MIN;
+		mono_release_deadline = KTIME_MAX;
+	}
+
+	if (clamp_floor != INT_MIN && out < clamp_floor)
+		out = clamp_floor;
+
+	mono_prev_engaged = engaged;
 	return out;
 }
 
@@ -533,14 +692,13 @@ static int shim_get(struct power_supply *psy,
 
 	if (prop == POWER_SUPPLY_PROP_CAPACITY) {
 		union power_supply_propval raw = {0}, cur = {0}, vol = {0}, t = {0};
-		int rc;
+		int rc, raw_cap, corrected, i_ua, result;
+		bool plugged, status_full, passthrough;
 
 		rc = read_prop(QG_NAME, POWER_SUPPLY_PROP_CAPACITY, &raw);
 		if (rc)
 			return rc;
 
-		/* Best-effort gather of inputs for ocv_correct; on any read
-		 * failure we forward the raw qg capacity. */
 		if (read_prop(QG_NAME, POWER_SUPPLY_PROP_CURRENT_NOW, &cur) ||
 		    read_prop(QG_NAME, POWER_SUPPLY_PROP_VOLTAGE_NOW, &vol) ||
 		    read_prop(QG_NAME, POWER_SUPPLY_PROP_TEMP, &t)) {
@@ -548,11 +706,68 @@ static int shim_get(struct power_supply *psy,
 			return 0;
 		}
 
-		val->intval = ocv_correct(raw.intval,
-					  typec_port_is_sink(),
-					  cur.intval * qg_current_sign,
-					  (u32)vol.intval,
-					  t.intval);
+		raw_cap = clamp(raw.intval, 0, 100);
+		plugged = typec_port_is_sink();
+		i_ua    = cur.intval * qg_current_sign;
+		status_full = plugged && abs(i_ua) <= CHG_THRESH_UA && raw_cap >= 98;
+		passthrough = READ_ONCE(shim_passthrough) != 0;
+
+		mutex_lock(&cap_lock);
+
+		/* passthrough → reset all pipeline state so a flip back is seamless */
+		if (passthrough) {
+			prev_passthrough     = true;
+			smoothed_centi_pp    = INT_MIN;
+			clamp_floor          = INT_MIN;
+			mono_release_deadline = KTIME_MAX;
+			mono_prev_engaged    = false;
+			last_reported        = raw_cap;
+			mutex_unlock(&cap_lock);
+			val->intval = raw_cap;
+			return 0;
+		}
+
+		/* leaving passthrough → re-seed so the EMA doesn't snap on a huge dt */
+		if (prev_passthrough) {
+			smoothed_centi_pp = INT_MIN;        /* triggers first-call seed in smooth_capacity */
+			mono_prev_engaged = false;          /* don't synthesize a stale engagement edge */
+			prev_passthrough  = false;
+		}
+
+		/* ocv_correct still acquires/releases cap_lock internally — we drop the lock
+		 * around it to preserve the existing locking discipline. */
+		mutex_unlock(&cap_lock);
+		corrected = ocv_correct(raw_cap, plugged, i_ua,
+					(u32)vol.intval, t.intval);
+		mutex_lock(&cap_lock);
+
+		if (corrected <= 15) {
+			result = corrected;
+		} else {
+			result = smooth_capacity(corrected);
+			result = monotonic_clamp(result, plugged, i_ua, status_full);
+		}
+
+		if (status_full || raw_cap >= 99)
+			if (raw_cap > result)
+				result = raw_cap;
+
+		result = clamp(result, 0, 100);
+		last_reported = result;
+
+		if (READ_ONCE(cap_debug))
+			pr_info_ratelimited(
+				"joyeuse_battery_shim: cap raw=%d corrected=%d smoothed=%d "
+				"floor=%d engaged=%d passthru=%d -> %d (t=%lld)\n",
+				raw_cap, corrected,
+				smoothed_centi_pp == INT_MIN ? -1 : smoothed_centi_pp / 100,
+				clamp_floor == INT_MIN ? -1 : clamp_floor,
+				mono_prev_engaged, passthrough, result,
+				ktime_to_ns(ktime_get_boottime()));
+
+		mutex_unlock(&cap_lock);
+
+		val->intval = result;
 		return 0;
 	}
 
@@ -690,5 +905,5 @@ module_exit(shim_exit);
 MODULE_LICENSE("GPL v2");
 MODULE_AUTHOR("alex / joyeuse mainline");
 MODULE_DESCRIPTION("PM6150 battery STATUS shim: qcom_qg + tcpm -> battery");
-MODULE_VERSION("0.2");
+MODULE_VERSION("0.3");
 MODULE_SOFTDEP("pre: qcom_qg tcpm");
