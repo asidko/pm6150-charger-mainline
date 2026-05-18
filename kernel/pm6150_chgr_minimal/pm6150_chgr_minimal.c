@@ -37,8 +37,10 @@
 #define MISC_BASE   0x1600
 
 #define USBIN_INT_RT_STS_REG        (USBIN_BASE + 0x10) /* 0x1310 */
+#define USBIN_INT_LATCHED_CLR_REG   (USBIN_BASE + 0x14) /* 0x1314 */
 #define USBIN_CMD_IL_REG            (USBIN_BASE + 0x40) /* 0x1340 */
 #define USBIN_CMD_ICL_OVERRIDE_REG  (USBIN_BASE + 0x42) /* 0x1342 */
+#define USBIN_ADAPTER_ALLOW_OVERRIDE_REG (USBIN_BASE + 0x44) /* 0x1344 */
 #define USBIN_ADAPTER_ALLOW_CFG_REG (USBIN_BASE + 0x60) /* 0x1360 */
 #define USBIN_LOAD_CFG_REG          (USBIN_BASE + 0x65) /* 0x1365 */
 #define USBIN_ICL_OPTIONS_REG       (USBIN_BASE + 0x66) /* 0x1366 */
@@ -64,8 +66,22 @@
 #define USBIN_AICL_PERIODIC_RERUN_EN_BIT BIT(4)
 #define SUSPEND_ON_COLLAPSE_USBIN_BIT   BIT(7)
 
-/* Adapter-allow window: per downstream default, accept 5 V to 12 V. */
+/*
+ * USBIN_ADAPTER_ALLOW_CFG_REG (0x1360): the static OVP comparator window
+ * applied at all times. Value 0x0C (decimal 12) allows 5–12 V; anything
+ * narrower trips the OV comparator the moment PD steps to 9 V or PPS
+ * walks the rail. This is the Qualcomm shutdown default for a reason.
+ */
 #define USBIN_ADAPTER_ALLOW_5V_TO_12V   12
+
+/*
+ * USBIN_ADAPTER_ALLOW_OVERRIDE_REG (0x1344): runtime override of the
+ * adapter-allow window, used while a PD/PPS contract is active. BIT(3)
+ * = CONTINUOUS, accepts the full 4–12 V range so PPS voltage walks
+ * don't trip the OV comparator. Mirrors smblib_set_usb_pd_allowed_voltage
+ * in downstream Qualcomm drivers.
+ */
+#define USBIN_ADAPTER_ALLOW_OVERRIDE_CONTINUOUS BIT(3)
 
 /* WD_CFG (0x1651) bits — bark/bite watchdog */
 #define WD_CFG_REG                  (MISC_BASE + 0x51) /* 0x1651 */
@@ -205,6 +221,8 @@ static const struct named_reg snapshot_table[] = {
 	{ "USBIN_INT_RT_STS  (0x1310)", USBIN_INT_RT_STS_REG },
 	{ "USBIN_CMD_IL      (0x1340)", USBIN_CMD_IL_REG },
 	{ "CMD_ICL_OVERRIDE  (0x1342)", USBIN_CMD_ICL_OVERRIDE_REG },
+	{ "ADAPT_ALLOW_OVR   (0x1344)", USBIN_ADAPTER_ALLOW_OVERRIDE_REG },
+	{ "ADAPT_ALLOW_CFG   (0x1360)", USBIN_ADAPTER_ALLOW_CFG_REG },
 	{ "USBIN_OPTIONS_1   (0x1362)", 0x1362 },
 	{ "USBIN_OPTIONS_2   (0x1363)", 0x1363 },
 	{ "USBIN_LOAD_CFG    (0x1365)", USBIN_LOAD_CFG_REG },
@@ -408,11 +426,34 @@ static int apply_charge_config(void)
 	if (rc) goto err;
 
 	/*
-	 * 8. clear USBIN_SUSPEND — but only if VBUS is currently healthy.
+	 * 8. widen the OVP comparator window BEFORE sampling INT_RT_STS.
+	 * Boot defaults often leave USBIN_ADAPTER_ALLOW_CFG at the 5 V-only
+	 * setting; once TCPM walks VBUS up to 9 V via PD/PPS the live OV
+	 * comparator (the source of INT_RT_STS bit 3) latches truthy and
+	 * the fault gate below would block forever. ALLOW_CFG widens the
+	 * always-on window to 5–12 V; OVERRIDE = CONTINUOUS handles the
+	 * full PPS range while a PD contract is up.
+	 */
+	rc = regmap_write(pm6150_rm, USBIN_ADAPTER_ALLOW_CFG_REG,
+			  USBIN_ADAPTER_ALLOW_5V_TO_12V);
+	if (rc) goto err;
+	rc = regmap_write(pm6150_rm, USBIN_ADAPTER_ALLOW_OVERRIDE_REG,
+			  USBIN_ADAPTER_ALLOW_OVERRIDE_CONTINUOUS);
+	if (rc) goto err;
+	/*
+	 * 9. clear any USBIN latched interrupt bits left over from a
+	 * pre-fix transient (W1C; only currently-low bits fall, so a real
+	 * ongoing fault stays visible).
+	 */
+	regmap_write(pm6150_rm, USBIN_INT_LATCHED_CLR_REG, 0xFF);
+
+	/*
+	 * 10. clear USBIN_SUSPEND — but only if VBUS is currently healthy.
 	 * SMB5's HW OV/UV cutoff is independent of the SUSPEND bit, but
 	 * explicit gating here avoids enabling input on a known-faulted
 	 * source and gives the dmesg trail of a fault the next reader
-	 * needs.
+	 * needs. With the window widened in step 8, RT_STS bit 3 deasserts
+	 * within microseconds for any in-spec adapter voltage.
 	 */
 	if (usbin_fault_present()) {
 		pr_warn("pm6150_chgr: USBIN OV/UV asserted, keeping suspend\n");
@@ -836,6 +877,25 @@ static int __init pm6150_chgr_init(void)
 				   BARK_WDOG_INT_EN_BIT |
 				   WATCHDOG_TRIGGER_AFP_EN_BIT, 0);
 
+	/*
+	 * Unconditionally widen the OVP comparator window at probe, BEFORE
+	 * we sample is_usb_plugged(). The plug detector itself rides on the
+	 * USBIN comparator and gets wedged off if the boot-default 5 V-only
+	 * window leaves OV asserted against a 9 V PD rail still on the
+	 * cable. ALLOW_CFG = 5-12 V is the Qualcomm shutdown default and the
+	 * safe always-on choice; OVERRIDE = CONTINUOUS covers active PPS.
+	 * Latched-clear sweeps any stale one-shots so the post-init snapshot
+	 * reflects only live state.
+	 */
+	if (enable_writes) {
+		regmap_write(pm6150_rm, USBIN_ADAPTER_ALLOW_CFG_REG,
+			     USBIN_ADAPTER_ALLOW_5V_TO_12V);
+		regmap_write(pm6150_rm, USBIN_ADAPTER_ALLOW_OVERRIDE_REG,
+			     USBIN_ADAPTER_ALLOW_OVERRIDE_CONTINUOUS);
+		regmap_write(pm6150_rm, USBIN_INT_LATCHED_CLR_REG, 0xFF);
+		pr_info("pm6150_chgr: USBIN OVP window opened to 5-12 V (CONTINUOUS for PPS)\n");
+	}
+
 	was_plugged = is_usb_plugged();
 	if (was_plugged) {
 		mutex_lock(&apply_lock);
@@ -921,5 +981,5 @@ module_exit(pm6150_chgr_exit);
 MODULE_LICENSE("GPL v2");
 MODULE_AUTHOR("alex / joyeuse mainline");
 MODULE_DESCRIPTION("PM6150 SMB5 minimal charger init for Xiaomi joyeuse");
-MODULE_VERSION("0.3");
+MODULE_VERSION("0.4");
 MODULE_SOFTDEP("pre: qcom_qg");
