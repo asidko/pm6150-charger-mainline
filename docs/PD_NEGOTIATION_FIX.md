@@ -83,13 +83,22 @@ cat /sys/firmware/devicetree/base/model
 sudo cp arch/arm64/boot/dts/qcom/sm7125-xiaomi-joyeuse-tianma.dtb \
         /boot/dtbs/qcom/sm7125-xiaomi-joyeuse-tianma-pd.dtb
 
-# 4. Tell systemd-boot to load it
-sudo cp /boot/loader/entries/pmos.conf /boot/loader/entries/pmos.conf.bak
-sudo sed -i '/^initrd /a devicetree /dtbs/qcom/sm7125-xiaomi-joyeuse-tianma-pd.dtb' \
-    /boot/loader/entries/pmos.conf
-sudo sync
+# 4. Tell systemd-boot to load it — persistent via /etc/deviceinfo
+#
+#    Do NOT hand-edit /boot/loader/entries/pmos.conf. postmarketOS `boot-deploy`
+#    regenerates that file from scratch on every `mkinitfs` run (which is
+#    triggered by every kernel or initramfs upgrade). The supported override
+#    surface is `/etc/deviceinfo` — boot-deploy reads it, emits the
+#    `devicetree` line into pmos.conf, and copies the DTB to the ESP root.
+sudo cp /etc/deviceinfo /etc/deviceinfo.bak
+echo 'deviceinfo_dtb="qcom/sm7125-xiaomi-joyeuse-tianma-pd"' | sudo tee -a /etc/deviceinfo
+sudo mkinitfs
+# Inspect the regenerated entry — should now end with `devicetree /sm7125-xiaomi-joyeuse-tianma-pd.dtb`
+sudo cat /boot/loader/entries/pmos.conf
 sudo reboot
 ```
+
+> **History — why the v0.5 / v0.6 / v0.6.1 install instructions broke after upgrades.** Earlier releases told users to `sed -i` a `devicetree` line into `pmos.conf`. That works exactly once: the next kernel package, initramfs rebuild, or `pmbootstrap install` invokes `mkinitfs`, which calls `boot-deploy`, which truncates and rewrites the entry from a heredoc that has no `devicetree` directive — silently reverting the fix. Symptom: phone discharges while plugged, port reports `power-role = "source"`, charger reports 0 W output. Fixed in v0.6.2 by routing through `deviceinfo_dtb` instead.
 
 For the **prebuilt DTB** matching kernel `6.14.7-sm7125`, see the
 [v0.5 GitHub release](https://github.com/asidko/pm6150-charger-mainline/releases/latest)
@@ -117,14 +126,15 @@ ls /sys/class/typec/port0-partner
 ## Rollback
 
 ```bash
-sudo cp /boot/loader/entries/pmos.conf.bak /boot/loader/entries/pmos.conf
-sudo sync
+# Remove the deviceinfo override and regenerate pmos.conf without the directive
+sudo cp /etc/deviceinfo.bak /etc/deviceinfo        # or hand-strip the deviceinfo_dtb= line
+sudo mkinitfs
 sudo reboot
 ```
 
-That's it. No bootloader to re-flash, no fastboot. systemd-boot stops
-applying the override, U-Boot's built-in (source-only) FDT takes effect
-again.
+That's it. No bootloader to re-flash, no fastboot. boot-deploy stops
+emitting the `devicetree` line, U-Boot's built-in (source-only) FDT
+takes effect again.
 
 ## Why no PPS / 20 V
 

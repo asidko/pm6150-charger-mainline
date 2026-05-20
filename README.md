@@ -66,11 +66,16 @@ sudo systemctl daemon-reload && sudo systemctl enable pm6150-chgr-late.service
 # OPTIONAL — enable charging from any USB-C source (PD-only chargers, Mac, laptops)
 # Pick the DTB matching your panel: tianma or huaxing — `cat /sys/firmware/devicetree/base/model`
 sudo install -m644 sm7125-xiaomi-joyeuse-tianma-pd.dtb /boot/dtbs/qcom/
-sudo cp /boot/loader/entries/pmos.conf /boot/loader/entries/pmos.conf.bak
-sudo sed -i '/^initrd /a devicetree /dtbs/qcom/sm7125-xiaomi-joyeuse-tianma-pd.dtb' \
-    /boot/loader/entries/pmos.conf
-sudo sync
-# Reboot once; verify with `cat /sys/.../typec@1500/connector/power-role` → "dual"
+
+# Persistent DTB override via /etc/deviceinfo. boot-deploy regenerates
+# /boot/loader/entries/pmos.conf on every mkinitfs/kernel/initramfs upgrade,
+# so a hand-edited `devicetree` line WILL NOT persist — this is the supported
+# pmOS path that survives all regenerations.
+sudo cp /etc/deviceinfo /etc/deviceinfo.bak
+echo 'deviceinfo_dtb="qcom/sm7125-xiaomi-joyeuse-tianma-pd"' | sudo tee -a /etc/deviceinfo
+sudo mkinitfs        # boot-deploy emits `devicetree …-pd.dtb` into pmos.conf and copies the DTB to /boot/
+sudo reboot
+# Verify after reboot: `cat /sys/firmware/devicetree/base/soc@0/spmi@c440000/pmic@0/typec@1500/connector/power-role` → "dual"
 ```
 
 Module load order matters: `qcom_qg` → `joyeuse_battery_shim` → `pm6150_chgr_minimal`. The `MODULE_SOFTDEP` only orders the module list, not probe completion — `pm6150_chgr_minimal` queries the gauge's PSY at insmod time, which races against `qcom_qg` registering it. The `pm6150-chgr-late.service` unit waits for `/sys/class/power_supply/qcom_qg` to appear, then modprobes — guaranteed-good ordering.

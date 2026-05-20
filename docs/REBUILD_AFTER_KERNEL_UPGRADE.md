@@ -81,3 +81,15 @@ ERROR: modpost: "power_supply_get_by_name" [...] undefined!
 
 With `KBUILD_MODPOST_WARN=1`, these are downgraded to warnings; the .ko
 links cleanly; symbols resolve at insmod time from the running kernel.
+
+## DTB / PD-fix persistence across kernel upgrades
+
+If you also installed the PD-fix DTB (see [`PD_NEGOTIATION_FIX.md`](PD_NEGOTIATION_FIX.md)),
+remember that `/etc/deviceinfo` is the durable selector. As long as the
+`deviceinfo_dtb` line points at a file that still exists under
+`/boot/dtbs/qcom/`, `boot-deploy` will keep emitting the `devicetree`
+directive into `pmos.conf` on every regeneration. If you rebuild a new
+PD-fix DTB against the new kernel and write it under the same filename
+(`sm7125-xiaomi-joyeuse-tianma-pd.dtb` / `…-huaxing-pd.dtb`), nothing
+else needs to change. If you rename it, update `/etc/deviceinfo` and
+run `sudo mkinitfs` to re-emit the entry.
